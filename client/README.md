@@ -12,8 +12,10 @@ python3 -m pip install bleak
 python3 client/ble-uart.py 43:43:A1:12:1F:AC
 ```
 
-Pass a watch advertising name instead of an address to scan for it, and use
-`--adapter hci1` to select a non-default BlueZ adapter. The default REPL needs
+Pass a watch advertising name instead of an address to scan for it. With an
+address and no `--adapter`, the watch is looked up on whichever adapter BlueZ
+knows it (a re-plugged USB adapter can come back as `hci1`); `--adapter hci1`
+forces one. The default REPL needs
 a real terminal and puts it in raw mode; press **Ctrl-]** to disconnect locally.
 `--line-mode` is intentionally the non-interactive option for pipes and simple
 scripts. It sends LF-terminated lines as CR, like a terminal

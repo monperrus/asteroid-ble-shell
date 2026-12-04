@@ -47,10 +47,43 @@ def device_path(address: str, adapter: str | None) -> str:
     return f"/org/bluez/{adapter or 'hci0'}/dev_{address.upper().replace(':', '_')}"
 
 
+def pick_device_path(address: str, objects: dict[str, dict]) -> str | None:
+    """The watch's object among BlueZ's (GetManagedObjects), on any adapter.
+
+    A connected one first, then any known one; else the watch's path under the
+    first adapter. None when BlueZ has no adapter at all. The adapter's name
+    (hci0, hci1, ...) changes when a USB adapter is re-plugged or reset.
+    """
+    suffix = "/dev_" + address.upper().replace(":", "_")
+    known = sorted(path for path, ifaces in objects.items()
+                   if path.endswith(suffix) and "org.bluez.Device1" in ifaces)
+    for path in known:
+        connected = objects[path]["org.bluez.Device1"].get("Connected")
+        if getattr(connected, "value", connected) is True:
+            return path
+    if known:
+        return known[0]
+    adapters = sorted(path for path, ifaces in objects.items() if "org.bluez.Adapter1" in ifaces)
+    return adapters[0] + suffix if adapters else None
+
+
+async def find_device_path(address: str, adapter: str | None) -> str:
+    """device_path for a given adapter; without one, wherever BlueZ has the watch."""
+    if adapter:
+        return device_path(address, adapter)
+    from dbus_fast import MessageType
+
+    reply = await _bluez_call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
+    if reply.message_type != MessageType.METHOD_RETURN:
+        return device_path(address, None)
+    return pick_device_path(address, reply.body[0]) or device_path(address, None)
+
+
 async def resolve(watch: str, adapter: str | None, scan_timeout: float) -> BLEDevice:
     """An address needs no scan; a name is looked up among advertisements."""
     if ":" in watch:
-        return BLEDevice(watch.upper(), None, {"path": device_path(watch, adapter), "props": None})
+        path = await find_device_path(watch, adapter)
+        return BLEDevice(watch.upper(), None, {"path": path, "props": None})
     device = await BleakScanner.find_device_by_filter(
         lambda dev, adv: watch.casefold() in (dev.name or adv.local_name or "").casefold(),
         timeout=scan_timeout,

@@ -169,3 +169,51 @@ def test_stale_holder_files_are_ignored(fake, tmp_path, monkeypatch) -> None:
     (holders / "notes.txt").touch()
     assert ble_link.link_holders("43:43:A1:12:1F:AC") == []
     assert asyncio.run(session()).disconnected
+
+
+class Variant:
+    def __init__(self, value) -> None:
+        self.value = value
+
+
+WATCH = "43:43:A1:12:1F:AC"
+DEV = "dev_43_43_A1_12_1F_AC"
+
+
+def objects(*entries: tuple[str, str, bool | None]) -> dict:
+    """GetManagedObjects as dbus_fast returns it: path -> interface -> props."""
+    out: dict = {}
+    for path, iface, connected in entries:
+        props = {} if connected is None else {"Connected": Variant(connected)}
+        out.setdefault(path, {})[iface] = props
+    return out
+
+
+def test_watch_found_on_a_renumbered_adapter() -> None:
+    # 2026-12-04: the laptop's USB adapter came back as hci1; a fixed hci0 path
+    # made every Connect fail with UnknownObject.
+    objs = objects(("/org/bluez/hci1", "org.bluez.Adapter1", None),
+                   (f"/org/bluez/hci1/{DEV}", "org.bluez.Device1", False))
+    assert ble_link.pick_device_path(WATCH, objs) == f"/org/bluez/hci1/{DEV}"
+
+
+def test_connected_copy_wins_over_a_stale_one() -> None:
+    objs = objects(("/org/bluez/hci0", "org.bluez.Adapter1", None),
+                   ("/org/bluez/hci1", "org.bluez.Adapter1", None),
+                   (f"/org/bluez/hci0/{DEV}", "org.bluez.Device1", False),
+                   (f"/org/bluez/hci1/{DEV}", "org.bluez.Device1", True))
+    assert ble_link.pick_device_path(WATCH.lower(), objs) == f"/org/bluez/hci1/{DEV}"
+
+
+def test_unknown_watch_goes_under_the_first_adapter() -> None:
+    objs = objects(("/org/bluez/hci2", "org.bluez.Adapter1", None),
+                   ("/org/bluez/hci2/dev_11_22_33_44_55_66", "org.bluez.Device1", True))
+    assert ble_link.pick_device_path(WATCH, objs) == f"/org/bluez/hci2/{DEV}"
+
+
+def test_no_adapter_at_all() -> None:
+    assert ble_link.pick_device_path(WATCH, {}) is None
+
+
+def test_explicit_adapter_is_not_looked_up() -> None:
+    assert asyncio.run(ble_link.find_device_path(WATCH, "hci3")) == f"/org/bluez/hci3/{DEV}"
