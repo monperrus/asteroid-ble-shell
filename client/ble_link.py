@@ -14,7 +14,10 @@ it:
   that other client's connect (with a retry each second, the link stayed down
   for 37 s). ``InProgress`` is retried for as long as such a connect may take
   (watch-autolock's runs up to 30 s), and the resulting link counts as the
-  other client's;
+  other client's; ``org.bluez.Error.Failed: le-connection-abort-by-local``
+  is retried too, up to ``ABORT_ATTEMPTS`` connects: the host's controller
+  gives up on a link the watch already sees up (its shell starts), about one
+  connect in ten on 2026-12-19, and the next Connect works;
 - on exit, a link that existed before, or that another client was opening, is
   kept: Bleak would otherwise send ``Device1.Disconnect``, which drops the
   link for every client. So is a link a live program has registered as
@@ -37,6 +40,8 @@ from bleak.exc import BleakDBusError
 OTHER_CONNECT_WAIT = 35.0  # seconds to wait out another client's Connect (busctl --timeout=30)
 RETRY_DELAY = 1.0
 DISCONNECT_TIMEOUT = 10.0
+ABORT_ATTEMPTS = 4  # Device1.Connect calls while BlueZ answers le-connection-abort-by-local
+TRANSIENT_ABORT = ("org.bluez.Error.Failed", "le-connection-abort-by-local")
 
 
 def bluez_kwargs(adapter: str | None) -> dict:
@@ -120,12 +125,15 @@ async def bluez_connected(path: str) -> bool:
     return reply.message_type == MessageType.METHOD_RETURN and bool(reply.body[0].value)
 
 
-async def bluez_connect(path: str, timeout: float) -> str | None:
-    """Device1.Connect; None on success, else the D-Bus error name. Never disconnects."""
+async def bluez_connect(path: str, timeout: float) -> tuple[str, str] | None:
+    """Device1.Connect; None on success, else the D-Bus error name and message. Never disconnects."""
     from dbus_fast import MessageType
 
     reply = await _bluez_call(path, "org.bluez.Device1", "Connect", timeout=timeout)
-    return None if reply.message_type == MessageType.METHOD_RETURN else reply.error_name
+    if reply.message_type == MessageType.METHOD_RETURN:
+        return None
+    message = reply.body[0] if reply.body and isinstance(reply.body[0], str) else ""
+    return reply.error_name or "", message
 
 
 async def bring_up(path: str, timeout: float) -> bool:
@@ -133,13 +141,20 @@ async def bring_up(path: str, timeout: float) -> bool:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + OTHER_CONNECT_WAIT
     other = False
+    aborts = 0
     while not await bluez_connected(path):
         error = await bluez_connect(path, timeout)
         if error is None:
             break
-        if error != "org.bluez.Error.InProgress" or loop.time() >= deadline:
-            raise BleakDBusError(error, [])
-        other = True
+        name, message = error
+        if error == TRANSIENT_ABORT:
+            aborts += 1
+            if aborts >= ABORT_ATTEMPTS:
+                raise BleakDBusError(name, [f"{message} ({aborts} connects in a row)"])
+        elif name != "org.bluez.Error.InProgress" or loop.time() >= deadline:
+            raise BleakDBusError(name, [message] if message else [])
+        else:
+            other = True
         await asyncio.sleep(RETRY_DELAY)
     return other
 

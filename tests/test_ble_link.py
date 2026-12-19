@@ -1,4 +1,4 @@
-"""ble_link: leave the watch's link as it was found; retry InProgress."""
+"""ble_link: leave the watch's link as it was found; retry InProgress and a transient abort."""
 
 from __future__ import annotations
 
@@ -61,12 +61,13 @@ def fake(monkeypatch):
             state["connected"] = True
         return state["connected"]
 
-    async def bluez_connect(path: str, timeout: float) -> str | None:
+    async def bluez_connect(path: str, timeout: float) -> tuple[str, str] | None:
         state["connects"] += 1
         error = state["connect_errors"].pop(0) if state["connect_errors"] else None
         if error is None:
             state["connected"] = True
-        return error
+            return None
+        return error if isinstance(error, tuple) else (error, "")
 
     monkeypatch.setattr(ble_link, "bluez_connected", bluez_connected)
     monkeypatch.setattr(ble_link, "bluez_connect", bluez_connect)
@@ -117,6 +118,28 @@ def test_failed_raw_connect_raises(fake) -> None:
     fake["connect_errors"] = ["org.bluez.Error.InProgress"] * 10**6
     with pytest.raises(BleakDBusError):
         asyncio.run(session())
+
+
+def test_transient_abort_is_retried_and_the_link_closed_after(fake) -> None:
+    # 2026-12-19: about one Connect in ten failed so, and the next one worked.
+    fake["connect_errors"] = [ble_link.TRANSIENT_ABORT] * 2
+    client = asyncio.run(session())
+    assert fake["connects"] == 3
+    assert client.disconnected  # the link is this session's own
+
+
+def test_endless_abort_raises_with_bluez_message(fake) -> None:
+    fake["connect_errors"] = [ble_link.TRANSIENT_ABORT] * 100
+    with pytest.raises(BleakDBusError, match="le-connection-abort-by-local"):
+        asyncio.run(session())
+    assert fake["connects"] == ble_link.ABORT_ATTEMPTS
+
+
+def test_other_failed_is_not_retried(fake) -> None:
+    fake["connect_errors"] = [("org.bluez.Error.Failed", "br-connection-page-timeout")] * 5
+    with pytest.raises(BleakDBusError, match="br-connection-page-timeout"):
+        asyncio.run(session())
+    assert fake["connects"] == 1
 
 
 def test_inprogress_is_retried_and_the_link_left_to_its_opener(fake) -> None:
