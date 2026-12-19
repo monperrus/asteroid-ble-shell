@@ -76,6 +76,18 @@ even when the remote command fails, so `set -e` would not stop on it.
 Open **BLE SHELL** in the launcher and tap the large centre dial until it says
 **SHELL ARMED**. This enables a 15-minute access window.
 
+From a shell already on the watch (adb or ssh), the same window is opened with
+the control interface the tile uses, as `ceres` on its session bus; over adb,
+which runs as root, prefix `runuser -u ceres --`:
+
+```sh
+env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+  busctl --user call org.asteroidos.btsyncd /org/asteroidos/btsyncd/uart \
+  org.asteroidos.BleUart1 Arm i 900   # seconds; Disarm to close it
+```
+
+Arm it before leaving USB or Wi-Fi, when BLE will be the only way in.
+
 ### Connect from Linux
 
 ```sh
@@ -110,8 +122,9 @@ silently while BLE UART is disarmed, so a mute shell exits with status 1 and
 
 An arbitrary nearby BLE device cannot open the shell. A UART session requires:
 
-1. Local arm by the watch owner. It starts disabled after boot and has a
-   bounded deadline; the UI uses 15 minutes.
+1. Local arm by the watch owner, on the watch or from a shell already on it
+   (adb, ssh), which can run commands anyway. It starts disabled after boot
+   and has a bounded deadline; the UI uses 15 minutes.
 2. BlueZ encrypted, authenticated GATT access: RX is
    `encrypt-authenticated-write`; TX is `encrypt-authenticated-notify`.
 3. A peer that is already both paired and trusted on the watch.
