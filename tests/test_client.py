@@ -145,3 +145,80 @@ def test_probe_shell_without_time_for_a_retry(monkeypatch) -> None:
     watch = _ProbeWatch(None)
     assert not asyncio.run(ble_uart.probe_shell(watch, watch, watch.answered, None, 0.05))
     assert watch.calls == ["probe"]
+
+
+def test_done_marker_output_differs_from_its_echo() -> None:
+    command, marker = ble_uart.done_marker("0123abcd")
+    assert command.endswith(b"\r")
+    assert marker not in command  # the PTY's echo of the command must not count as done
+    assert marker == b"__BLEUART_DONE_0123abcd"
+
+
+def test_done_watch_sees_a_marker_split_across_notifications() -> None:
+    watch = ble_uart.DoneWatch(b"__BLEUART_DONE_0123abcd")
+    for chunk in (b"output\r\n__BLEUART_", b"DONE_0123", b"abcd\r\nsh-5.3$ "):
+        assert not watch.seen.is_set()
+        watch.feed(bytearray(chunk))
+    assert watch.seen.is_set()
+
+
+def test_done_watch_ignores_the_echoed_command() -> None:
+    command, marker = ble_uart.done_marker("0123abcd")
+    watch = ble_uart.DoneWatch(marker)
+    watch.feed(bytearray(b"sh-5.3$ " + command.rstrip(b"\r") + b"\r\n"))
+    assert not watch.seen.is_set()
+
+
+def _line_mode(monkeypatch, stdin: bytes, answer: bool, disconnect: bool = False):
+    """Run line_mode_input on `stdin`; the fake watch prints the end marker when it gets it if `answer`."""
+    import io
+
+    monkeypatch.setattr(ble_uart.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(stdin)))
+    command, marker = ble_uart.done_marker("feed")
+    watch = ble_uart.DoneWatch(marker)
+    failure: list[BaseException] = []
+
+    async def run():
+        queue: asyncio.Queue[bytes] = asyncio.Queue()
+        stop = asyncio.Event()
+
+        async def fake_watch():
+            sent = []
+            while True:
+                data = await queue.get()
+                sent.append(data)
+                if data == command:
+                    if answer:
+                        watch.feed(bytearray(marker + b"\r\n"))
+                    if disconnect:
+                        stop.set()
+                    return sent
+
+        shell = asyncio.create_task(fake_watch())
+        await ble_uart.line_mode_input(queue, stop, (command, watch, 0.2), failure)
+        return await shell, stop.is_set()
+
+    sent, stopped = asyncio.run(run())
+    return sent, stopped, failure, command
+
+
+def test_line_mode_waits_for_the_commands_then_stops(monkeypatch) -> None:
+    sent, stopped, failure, command = _line_mode(monkeypatch, b"sleep 1\nuname\n", answer=True)
+    assert sent == [b"sleep 1\r", b"uname\r", command]
+    assert stopped and not failure
+
+
+def test_line_mode_fails_when_the_commands_outlive_done_timeout(monkeypatch) -> None:
+    _, stopped, failure, _ = _line_mode(monkeypatch, b"sleep 100\n", answer=False)
+    assert stopped
+    assert len(failure) == 1 and "did not finish" in str(failure[0])
+
+
+def test_line_mode_disconnect_is_not_reported_as_a_timeout(monkeypatch) -> None:
+    # the disconnect callback reports that itself
+    _, stopped, failure, _ = _line_mode(monkeypatch, b"reboot\n", answer=False, disconnect=True)
+    assert stopped and not failure
+
+
+def test_an_error_without_a_message_is_named() -> None:
+    assert ble_uart.explain_error(TimeoutError()) == "TimeoutError"

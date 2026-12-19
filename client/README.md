@@ -19,7 +19,12 @@ forces one. The default REPL needs
 a real terminal and puts it in raw mode; press **Ctrl-]** to disconnect locally.
 `--line-mode` is intentionally the non-interactive option for pipes and simple
 scripts. It sends LF-terminated lines as CR, like a terminal
-Enter. Both modes exit with status 1 when the shell does not answer an initial
+Enter. At the end of stdin it sends an end-marker command
+(`printf '%s%s\n' __BLEUART_DONE_ <token>`, shown in the output) and waits up to
+`--done-timeout` seconds (60) for its output: ending the session stops the
+watch's shell, so a command still running would be killed and its output lost.
+When the marker does not come in time, the client exits with status 1;
+`--done-timeout 0` restores the old behaviour (wait `--line-settle` only). Both modes exit with status 1 when the shell does not answer an initial
 empty command line within `--arm-timeout` seconds: BLE UART is not armed. With
 no answer after 2 s they first unsubscribe from TX, wait 2 s and probe again:
 on a link kept up by another program, a session started right after the

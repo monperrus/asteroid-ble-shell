@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import contextlib
 import os
+import secrets
 import sys
 import termios
 import tty
@@ -31,6 +32,7 @@ PROBE = b"\r"  # an empty command line: the shell answers with its prompt
 WRITE_TIMEOUT = 10.0  # seconds one chunk may take before the client fails loudly
 PROBE_RETRY_AFTER = 2.0  # seconds without a prompt before resubscribing once
 SHELL_REAP_TIME = 2.0  # the watch reaps a stopped shell within 1.5 s (SIGHUP, then SIGTERM)
+DONE_PREFIX = b"__BLEUART_DONE_"
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,6 +58,13 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=1,
         help="maximum seconds to flush stdin after EOF in --line-mode (default: 1)",
+    )
+    parser.add_argument(
+        "--done-timeout",
+        type=float,
+        default=60,
+        help="seconds to wait in --line-mode, after stdin EOF, for the commands to finish "
+        "(an end marker printed by the shell); 0 waits only --line-settle (default: 60)",
     )
     parser.add_argument(
         "--arm-timeout",
@@ -175,17 +184,64 @@ def to_terminal_line(line: bytes) -> bytes:
     return line
 
 
-async def line_mode_input(queue: asyncio.Queue[bytes], stop: asyncio.Event) -> None:
+def done_marker(token: str) -> tuple[bytes, bytes]:
+    """The end-marker command line and the output it prints.
+
+    The watch's PTY echoes the command, so its output must differ from it:
+    printf joins the prefix and the token that the command line keeps apart.
+    """
+    command = f"printf '%s%s\\n' {DONE_PREFIX.decode()} {token}\r".encode()
+    return command, DONE_PREFIX + token.encode()
+
+
+class DoneWatch:
+    """Sees the end marker in the watch output, even split across notifications."""
+
+    def __init__(self, marker: bytes) -> None:
+        self.marker = marker
+        self.tail = b""
+        self.seen = asyncio.Event()
+
+    def feed(self, data: bytes) -> None:
+        self.tail = (self.tail + bytes(data))[-(len(self.marker) * 2 + 64):]
+        if self.marker in self.tail:
+            self.seen.set()
+
+
+async def line_mode_input(
+    queue: asyncio.Queue[bytes],
+    stop: asyncio.Event,
+    done: tuple[bytes, DoneWatch, float] | None = None,
+    failure: list[BaseException] | None = None,
+) -> None:
+    """Send stdin lines; at EOF, with `done`, wait for the end marker before stopping.
+
+    Ending the session stops the watch's shell, so a command still running
+    would be killed and its output lost while the client exits 0.
+    """
     while not stop.is_set():
         line = await asyncio.to_thread(sys.stdin.buffer.readline)
         if not line:
-            stop.set()
-            return
+            break
         await queue.put(to_terminal_line(line))
+    if done is not None and not stop.is_set():
+        command, watch, timeout = done
+        await queue.put(command)
+        stopped = asyncio.ensure_future(stop.wait())
+        seen = asyncio.ensure_future(watch.seen.wait())
+        await asyncio.wait({stopped, seen}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        stopped.cancel()
+        seen.cancel()
+        if not watch.seen.is_set() and not stop.is_set() and failure is not None:
+            failure.append(RuntimeError(
+                f"the commands did not finish within --done-timeout {timeout:g} s; "
+                "the watch stops them when this session ends"
+            ))
+    stop.set()
 
 
 def explain_error(error: Exception) -> str:
-    text = str(error)
+    text = str(error) or type(error).__name__
     lower = text.casefold()
     if "not found" in lower:
         return f"watch not found: {text}"
@@ -253,9 +309,15 @@ async def run(args: argparse.Namespace) -> None:
             raise RuntimeError("NUS is incomplete: RX or TX characteristic is absent")
 
         answered = asyncio.Event()
+        done = None
+        if args.line_mode and args.done_timeout > 0:
+            command, marker = done_marker(secrets.token_hex(6))
+            done = (command, DoneWatch(marker), args.done_timeout)
 
         def on_tx(_, data: bytearray) -> None:
             answered.set()
+            if done is not None:
+                done[1].feed(data)
             write_stdout(bytearray(data))
 
         await client.start_notify(NUS_TX_UUID, on_tx)
@@ -274,7 +336,7 @@ async def run(args: argparse.Namespace) -> None:
         failure: list[BaseException] = []
         writer = asyncio.create_task(write_stream(rx, input_queue, stop, failure))
         reader = asyncio.create_task(
-            line_mode_input(input_queue, stop)
+            line_mode_input(input_queue, stop, done, failure)
             if args.line_mode
             else raw_terminal_input(input_queue, stop)
         )

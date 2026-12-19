@@ -112,6 +112,8 @@ printf 'uname -a\ndate\n' | python3 client/ble-uart.py --line-mode 43:43:A1:12:1
 
 Line mode turns each LF or CRLF line ending into the CR a terminal Enter
 sends; the watch shell loses every line after the first when fed bare LFs.
+It exits only once the commands have finished (an end marker, up to
+`--done-timeout`, 60 s), since ending the session kills the watch's shell.
 
 Before reading any input, the client sends an empty command line and waits for
 the shell's prompt (`--arm-timeout`, 5 s by default). The watch drops input

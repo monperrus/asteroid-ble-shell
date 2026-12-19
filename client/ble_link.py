@@ -143,7 +143,13 @@ async def bring_up(path: str, timeout: float) -> bool:
     other = False
     aborts = 0
     while not await bluez_connected(path):
-        error = await bluez_connect(path, timeout)
+        try:
+            error = await bluez_connect(path, timeout)
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                f"no connection to the watch within {timeout:g} s "
+                "(out of range, or its Bluetooth is off)"
+            ) from None
         if error is None:
             break
         name, message = error

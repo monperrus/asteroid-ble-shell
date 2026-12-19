@@ -240,3 +240,12 @@ def test_no_adapter_at_all() -> None:
 
 def test_explicit_adapter_is_not_looked_up() -> None:
     assert asyncio.run(ble_link.find_device_path(WATCH, "hci3")) == f"/org/bluez/hci3/{DEV}"
+
+
+def test_connect_timeout_is_named(fake, monkeypatch) -> None:
+    async def hangs(path: str, timeout: float):
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(ble_link, "bluez_connect", hangs)
+    with pytest.raises(RuntimeError, match="no connection to the watch within"):
+        asyncio.run(session())
