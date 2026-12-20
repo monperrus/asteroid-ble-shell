@@ -27,9 +27,6 @@ import fts
 
 INCOMING = "/.local/share/asteroid-deploy/incoming"
 
-MAX_ATTRIBUTE_VALUE_SIZE = 512
-FALLBACK_WRITE_SIZE = 20
-
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -198,10 +195,7 @@ async def connect_and_run(args: argparse.Namespace) -> object:
             version = struct.unpack("<I", bytes(raw).ljust(4, b"\0")[:4])[0]
             if version < fts.PROTOCOL_VERSION:
                 raise RuntimeError(f"watch speaks file transfer v{version}, need v{fts.PROTOCOL_VERSION}")
-        size = getattr(char, "max_write_without_response_size", None)
-        if not isinstance(size, int) or size <= 0:
-            size = FALLBACK_WRITE_SIZE
-        size = min(size, MAX_ATTRIBUTE_VALUE_SIZE)
+        size = await ble_link.write_size(char)
 
         async def send(data: bytes) -> None:
             await asyncio.wait_for(ble.write_gatt_char(char, data, response=False), args.timeout)

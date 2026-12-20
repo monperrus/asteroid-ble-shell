@@ -116,6 +116,39 @@ async def _bluez_call(path: str, interface: str, member: str, signature: str = "
         bus.disconnect()
 
 
+MAX_ATTRIBUTE_VALUE_SIZE = 512  # a GATT value; BlueZ drops longer Write Commands
+MIN_WRITE_SIZE = 20  # an ATT MTU of 23, the least a link has
+
+
+async def write_size(char: Any) -> int:
+    """The longest Write Command ``char`` takes: BlueZ's live MTU less 3, at most 512.
+
+    Bleak (3.1) takes GattCharacteristic1.MTU from the properties it got before
+    the MTU exchange finished (23) and updates them on PropertiesChanged, which
+    BlueZ 5.85 never sends on a reconnection: the characteristic objects are
+    kept from the first connection, and their MTU-change callback stays on that
+    connection's ATT (src/gatt-client.c, btd_gatt_client_connected; BlueZ master
+    registers it again). Bleak's writes are then 20 bytes on a 517 link, 25
+    times as many packets (2026-12-20: 9 kB in 22 s, 200 kB in 27 s once fixed).
+    A Get of the property returns the exchanged value. Bleak's figure is the
+    fallback.
+    """
+    from dbus_fast import MessageType
+
+    size = getattr(char, "max_write_without_response_size", None)
+    obj = getattr(char, "obj", None)  # Bleak on BlueZ: (D-Bus path, properties)
+    path = obj[0] if isinstance(obj, tuple) and obj else None
+    if path:
+        with contextlib.suppress(Exception):
+            reply = await _bluez_call(path, "org.freedesktop.DBus.Properties", "Get", "ss",
+                                      ["org.bluez.GattCharacteristic1", "MTU"], timeout=5)
+            if reply.message_type == MessageType.METHOD_RETURN:
+                size = int(reply.body[0].value) - 3
+    if not isinstance(size, int) or size < MIN_WRITE_SIZE:
+        size = MIN_WRITE_SIZE
+    return min(size, MAX_ATTRIBUTE_VALUE_SIZE)
+
+
 async def bluez_connected(path: str) -> bool:
     """Device1.Connected as BlueZ reports it; False when the device is unknown."""
     from dbus_fast import MessageType

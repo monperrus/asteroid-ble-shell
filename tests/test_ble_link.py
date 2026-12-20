@@ -249,3 +249,36 @@ def test_connect_timeout_is_named(fake, monkeypatch) -> None:
     monkeypatch.setattr(ble_link, "bluez_connect", hangs)
     with pytest.raises(RuntimeError, match="no connection to the watch within"):
         asyncio.run(session())
+
+
+def _char(path: str | None, bleak_size: int | None):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(obj=(path, {}) if path else None, max_write_without_response_size=bleak_size)
+
+
+def test_write_size_reads_bluez_live_mtu(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from dbus_fast import MessageType
+
+    calls = []
+
+    async def call(path, interface, member, signature="", body=None, timeout=None):
+        calls.append((path, body))
+        return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[SimpleNamespace(value=517)])
+
+    monkeypatch.setattr(ble_link, "_bluez_call", call)
+    # Bleak 3.1 still says 20 on a 517 link: BlueZ's live value wins, capped at 512
+    assert asyncio.run(ble_link.write_size(_char("/org/bluez/hci0/dev_X/char9c", 20))) == 512
+    assert calls == [("/org/bluez/hci0/dev_X/char9c", ["org.bluez.GattCharacteristic1", "MTU"])]
+
+
+def test_write_size_falls_back_to_bleak(monkeypatch) -> None:
+    async def broken(*_a, **_k):
+        raise OSError("no system bus")
+
+    monkeypatch.setattr(ble_link, "_bluez_call", broken)
+    assert asyncio.run(ble_link.write_size(_char("/p", 244))) == 244
+    assert asyncio.run(ble_link.write_size(_char(None, None))) == 20
+    assert asyncio.run(ble_link.write_size(_char(None, 600))) == 512

@@ -322,6 +322,7 @@ async def run(args: argparse.Namespace) -> None:
 
         await client.start_notify(NUS_TX_UUID, on_tx)
         rx = RxWriter(client)
+        rx.chunk_size = await ble_link.write_size(rx.char)
         print(
             "Connected to ceres@watch over BLE UART. Press Ctrl-] to disconnect.",
             file=sys.stderr,
