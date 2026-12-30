@@ -250,8 +250,8 @@ async def fetch(client: fts.Client, download: Download) -> dict | None:
     download.begin(version)
     size, path = version[0], download.remote.encode()
     download.progress.update(download.done, size)
-    # A chunk is stored once the next reply has come in its place: at times notifications arrive twice (2026-12-30, 4 in
-    # 7.5 MB, cause unknown), and a chunk of the right length then holds the wrong bytes.
+    # A chunk is stored once the next reply has come in its place: BlueZ sends each notification once per
+    # subscribed program of this host, to all of them, so with two a chunk of the right length holds the wrong bytes.
     chunk, at, command = b"", download.done, fts.READ
     async with client._lock:
         while at < size:

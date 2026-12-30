@@ -305,7 +305,7 @@ def test_each_connection_ends_its_subscription(tmp_path: Path, monkeypatch) -> N
 
 @pytest.mark.parametrize("twice", [range(3, 4), range(5, 99), range(6, 7), range(2, 3)])
 def test_get_stores_no_chunk_whose_notifications_came_twice(flaky, twice: range) -> None:
-    """Seen on the real link on 2026-12-30, cause unknown. Reply 1
+    """As while another program of this host is subscribed (client/README.md). Reply 1
     is the listing, 2 to 6 the chunks, so 6 is the last one."""
     make, root, local = flaky
     data = os.urandom(5_000)
