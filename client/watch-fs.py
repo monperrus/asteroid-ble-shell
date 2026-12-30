@@ -5,7 +5,9 @@ Remote paths are absolute and rooted at the watch user's home: ``/`` is
 ``/home/ceres``. The host must already be paired and trusted with the watch.
 
 Silent on success except for ``ls`` and ``get -``; ``--json`` prints one JSON
-document per command. Exit status: 0 success, 1 the watch refused or the link
+document per command. On a terminal, or with ``--progress``, ``get`` and ``put``
+show their progress on stderr. A ``get`` whose link breaks reconnects and goes on
+where it was; if the watch stays away, the same command resumes it later. Exit status: 0 success, 1 the watch refused or the link
 failed, 2 usage error.
 """
 
@@ -13,11 +15,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import fcntl
 import hashlib
+import io
 import json
+import os
+import re
+import stat
 import struct
 import sys
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,6 +35,9 @@ import app_bundle
 import fts
 
 INCOMING = "/.local/share/asteroid-deploy/incoming"
+READ_CHUNK = fts.DEFAULT_READ_CHUNK
+RETRIES = 5  # connections in a row that bring no byte before a get gives up
+RETRY_DELAY = 5.0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -39,6 +51,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--scan-timeout", type=float, default=15, help="name lookup timeout (s)")
     parser.add_argument("--timeout", type=float, default=15, help="max wait for each reply (s)")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--progress", action="store_true",
+                        help="progress of get and put on stderr, also when it is no terminal")
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("ls", help="list a directory")
     p.add_argument("path", nargs="?", default="/")
@@ -79,7 +93,191 @@ def local_target(remote: str, local: str | None) -> str:
     return local if local else (Path(remote.rstrip("/")).name or "download")
 
 
-async def run(args: argparse.Namespace, client: fts.Client) -> object:
+class Progress:
+    """Bytes, rate and time left on stderr: one line rewritten on a terminal, else a line every 10 s."""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.tty = sys.stderr.isatty()
+        self.on = self.tty or args.progress
+        self.first: tuple[float, int] | None = None
+        self.shown = 0.0
+        self.open = False
+
+    def update(self, done: int, total: int) -> None:
+        now = time.monotonic()
+        if self.first is None:
+            self.first, self.shown = (now, done), now
+        if not self.on or (not self.tty and done < total and now - self.shown < 10):
+            return
+        self.shown = now
+        text = f"{done / 1e6:.1f} of {total / 1e6:.1f} MB, {100 * done // total if total else 100} %"
+        start, before = self.first
+        if done > before and now > start:
+            rate = (done - before) / (now - start)
+            left = round((total - done) / rate)
+            text += f", {rate / 1e3:.1f} kB/s" + (f", {left // 60}:{left % 60:02} left" if left else "")
+        print(f"\r{text}\x1b[K" if self.tty else text, end="" if self.tty else "\n", file=sys.stderr, flush=True)
+        self.open = self.tty
+
+    def close(self) -> None:
+        """End the rewritten line. The rate starts again after it: a reconnection is not transfer time."""
+        if self.open:
+            print(file=sys.stderr)
+        self.open, self.first = False, None
+
+    def note(self, text: str) -> None:
+        self.close()
+        if self.on:
+            print(f"watch-fs: {text}", file=sys.stderr, flush=True)
+
+
+class LocalError(RuntimeError):
+    """This side cannot store the file: connecting again would not help."""
+
+
+class Download:
+    """A get that survives its connections.
+
+    The bytes go to ``.NAME.SIZE-MTIME.part`` beside the target, which is replaced once all are there. Size and mtime
+    are those of the file on the watch, so a later run resumes only the same version. Standard output and special
+    files (``/dev/null``) get the bytes from memory instead.
+    """
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.remote = args.remote
+        self.name = args.local if args.local == "-" else local_target(args.remote, args.local)
+        # through a symbolic link, to replace the file and not the link
+        self.target = None if self.name == "-" else Path(self.name).resolve()
+        if self.target and self.target.is_dir():
+            raise LocalError(f"{self.name} is a directory")
+        if self.target and self.target.exists() and not self.target.is_file():
+            self.special: Path | None = self.target
+            self.target = None
+        else:
+            self.special = None
+        self.progress = Progress(args)
+        self.version: tuple[int, int] | None = None  # size and mtime on the watch
+        self.part: Path | None = None
+        self.store: io.BufferedRandom | io.BytesIO = io.BytesIO()
+        self.done = 0
+
+    def begin(self, version: tuple[int, int]) -> None:
+        """Take what is already here of this version of the file; drop what is here of another."""
+        if version == self.version:
+            return
+        self.store.close()
+        self.store, self.done = io.BytesIO(), 0
+        if self.target:
+            try:
+                prefix = f".{self.target.name}."
+                part = self.target.with_name(f"{prefix}{version[0]}-{version[1]}.part")
+                for other in self.target.parent.iterdir():
+                    if (other != part and other.name.startswith(prefix)
+                            and re.fullmatch(r"\d+-\d+\.part", other.name[len(prefix):])):
+                        other.unlink()
+                self.store = part.open("a+b")
+                fcntl.flock(self.store, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise LocalError(f"another watch-fs is downloading {self.name}") from None
+            except OSError as error:
+                raise LocalError(str(error)) from error
+            self.part = part
+            self.done = self.store.seek(0, os.SEEK_END)
+            if self.done > version[0]:
+                self.store.truncate(0)
+                self.done = 0
+        self.version = version
+
+    def add(self, data: bytes) -> None:
+        assert self.version
+        try:
+            self.store.write(data)
+            self.store.flush()
+        except OSError as error:
+            raise LocalError(str(error)) from error
+        self.done += len(data)
+        self.progress.update(self.done, self.version[0])
+
+    def close(self) -> None:
+        self.progress.close()
+        self.store.close()  # and with it the lock
+
+    def finish(self) -> dict | None:
+        self.progress.close()
+        self.store.seek(0)
+        if self.name == "-":
+            sys.stdout.buffer.write(self.store.read())
+            sys.stdout.buffer.flush()
+            return None
+        digest = hashlib.sha256()
+        while block := self.store.read(1 << 20):
+            digest.update(block)
+        try:
+            if self.special:
+                self.store.seek(0)
+                self.special.write_bytes(self.store.read())
+            elif self.target and self.part:
+                if self.target.exists():
+                    self.part.chmod(stat.S_IMODE(self.target.stat().st_mode))
+                self.part.replace(self.target)
+        except OSError as error:
+            raise LocalError(str(error)) from error
+        return {"local": self.name, "size": self.done, "sha256": digest.hexdigest()}
+
+
+async def version_of(client: fts.Client, path: str) -> tuple[int, int] | None:
+    """Size and mtime of a file on the watch; None when its directory does not list it."""
+    parent, _, name = path.rpartition("/")
+    with contextlib.suppress(fts.FtsError):
+        for entry in await client.listdir(parent or "/"):
+            if entry.name == name and not entry.is_dir:
+                return entry.size, entry.mtime_ns
+    return None
+
+
+async def fetch(client: fts.Client, download: Download) -> dict | None:
+    """Get what is missing of the file, chunk by chunk.
+
+    Like ``fts.Client.read``, which returns only a whole file; fts.py itself has a copy in the server's repository,
+    and the two must stay equal.
+    """
+    version = await version_of(client, download.remote)
+    if version is None:  # the watch says what is wrong, or serves a file that it does not list
+        data = await client.read(download.remote)
+        download.begin((len(data), 0))
+        download.add(data[download.done:])
+        return download.finish()
+    download.begin(version)
+    size, path = version[0], download.remote.encode()
+    download.progress.update(download.done, size)
+    # A chunk is stored once the next reply has come in its place: at times notifications arrive twice (2026-12-30, 4 in
+    # 7.5 MB, cause unknown), and a chunk of the right length then holds the wrong bytes.
+    chunk, at, command = b"", download.done, fts.READ
+    async with client._lock:
+        while at < size:
+            want = min(READ_CHUNK, size - at)
+            await client._write(
+                fts.READ_REQ.pack(command, len(path), at, want) + path if command == fts.READ
+                else fts.READ_PACING_REQ.pack(command, fts.OK, at, want))
+            command = fts.READ_PACING
+            _, status, offset, _total, length = await client._reply(fts.READ_REPLY, fts.READ_DATA)
+            if status not in fts.STATUS_NAMES or offset != at or (status == fts.OK and not 0 < length <= want):
+                raise fts.ProtocolError(f"read reply 0x{status:02x}, {length} bytes at {offset}, expected {want} at {at}")
+            if status != fts.OK:
+                raise fts.FtsError("read", download.remote, status)
+            if chunk:
+                download.add(chunk)
+            chunk = await client._take(length)
+            at += length
+    after = await version_of(client, download.remote)  # also the reply that proves the last chunk
+    if after is None or after[0] < size or (after[0] == size and after != version):
+        raise fts.ProtocolError(f"{download.remote} changed during the transfer")
+    if chunk:
+        download.add(chunk)
+    return download.finish()
+
+
+async def run(args: argparse.Namespace, client: fts.Client, download: Download | None = None) -> object:
     """Execute one command; return the JSON-able result (None when there is nothing to say)."""
     if args.command == "ls":
         entries = await client.listdir(args.path)
@@ -88,19 +286,16 @@ async def run(args: argparse.Namespace, client: fts.Client) -> object:
             for e in entries
         ]
     if args.command == "get":
-        data = await client.read(args.remote)
-        if args.local == "-":
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
-            return None
-        target = local_target(args.remote, args.local)
-        Path(target).write_bytes(data)
-        return {"local": target, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        return await fetch(client, download or Download(args))
     if args.command == "put":
         data = Path(args.local).read_bytes()
         target = remote_target(args.local, args.remote)
         start = time.monotonic()
-        await client.write(target, data, mtime_ns=Path(args.local).stat().st_mtime_ns)
+        progress = Progress(args)
+        try:
+            await client.write(target, data, mtime_ns=Path(args.local).stat().st_mtime_ns, progress=progress.update)
+        finally:
+            progress.close()
         result = {
             "remote": target,
             "size": len(data),
@@ -176,13 +371,14 @@ def render(args: argparse.Namespace, result: object) -> None:
             print(json.dumps(result))
         return
     if args.command == "ls":
-        for e in result:  # type: ignore[union-attr]
+        for e in result:  # type: ignore[attr-defined]
             stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["mtime_ns"] / 1e9))
             name = e["name"] + ("/" if e["type"] == "dir" else "")
             print(f"{e['size']:>10}  {stamp}  {name}")
 
 
-async def connect_and_run(args: argparse.Namespace) -> object:
+@contextlib.asynccontextmanager
+async def open_client(args: argparse.Namespace) -> AsyncIterator[fts.Client]:
     import ble_link
 
     async with ble_link.WatchLink(args.watch, args.adapter, scan_timeout=args.scan_timeout) as ble:
@@ -202,13 +398,50 @@ async def connect_and_run(args: argparse.Namespace) -> object:
 
         client = fts.Client(send, size, timeout=args.timeout)
         await ble.start_notify(char, lambda _, data: client.on_notify(data))
-        return await run(args, client)
+        try:
+            yield client
+        finally:
+            # The watch drops a half-done command then. A link that another program holds stays up, and with it the
+            # subscription, as long as this process runs.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ble.stop_notify(char), args.timeout)
+
+
+async def connect_and_run(args: argparse.Namespace) -> object:
+    if args.command != "get":
+        async with open_client(args) as client:
+            return await run(args, client)
+    with contextlib.closing(Download(args)) as download:
+        return await keep_getting(args, download)
+
+
+async def keep_getting(args: argparse.Namespace, download: Download) -> object:
+    """Connect until the file is complete, or the watch stays away."""
+    failures = 0
+    while True:
+        before = download.done
+        try:
+            async with open_client(args) as client:
+                return await run(args, client, download)
+        except (fts.FtsError, LocalError):
+            raise
+        except Exception as error:  # a garbled stream too; Bleak raises its own types (BleakError, D-Bus errors)
+            if download.version is None:  # the transfer never started: out of reach, no such service
+                raise
+            failures = 0 if download.done > before else failures + 1
+            state = f"{error or type(error).__name__}; {download.done} of {download.version[0]} bytes received"
+            if failures == RETRIES:
+                raise RuntimeError(state + (", kept: the same command resumes" if download.part else "")) from error
+            download.progress.note(f"{state}, reconnecting")
+        await asyncio.sleep(RETRY_DELAY)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         result = asyncio.run(connect_and_run(args))
+    except KeyboardInterrupt:
+        return 130  # what a get received so far is kept
     except (fts.FtsError, fts.ProtocolError, TimeoutError, OSError, RuntimeError, app_bundle.BundleError) as error:
         if args.json:
             print(json.dumps({"error": str(error), "status": getattr(error, "status", None)}))

@@ -85,6 +85,14 @@ live watch.
 `install` packs and installs an app atomically (see `../deploy/README.md`):
 `watch-fs.py ADDRESS install ../app-tabata --name Tabata --icon ios-flame-outline`.
 
+`get` survives a broken link: it stores the bytes in `.NAME.SIZE-MTIME.part` beside the target, reconnects and
+goes on from there, and replaces the target only when the file is complete. A chunk is stored only once the reply after it came in its place: at
+times notifications arrive twice (seen 4 times in one 7.5 MB download on 2026-12-30, cause unknown), which garbles the chunk. It gives up after 5 connections in a row
+without a new byte, and keeps the `.part`: the same command resumes it. SIZE and MTIME are those of the
+file on the watch: when it changed, the transfer starts over, so a file that is still growing resumes only while it does not
+grow. `put` does not resume. On a terminal, or with `--progress` (before the command), both show bytes, rate and time left on stderr;
+for `put` these are the bytes handed to BlueZ, a little ahead of the watch.
+
 Commands: `ls`, `get` (`-` for stdout), `put` (a trailing `/` keeps the
 basename; `--verify` reads the file back and compares SHA-256), `rm`
 (recursive), `mkdir` (with parents), `mv`. Only `ls`, `get -` and `--json`
