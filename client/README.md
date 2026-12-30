@@ -62,6 +62,12 @@ may lose the race to connect and still want the link. Any other link the tool
 opened alone is closed, ignoring the
 spurious `EOFError` this host's BlueZ can report while it goes down.
 
+One program at a time may use a service that answers by notifications. With `StartNotify`, Bleak's default, BlueZ
+delivers each notification once per subscribed program, to all of them: with two, both streams are garbled
+(2026-12-30: 301 notifications doubled while a second program was subscribed for 10 s, none otherwise). So file service clients subscribe
+with `ble_link.subscribe`: it uses `AcquireNotify`, which BlueZ grants to one program and takes back when that ends, even by
+`kill -9`. The others get `ble_link.Busy` at once.
+
 ## File transfer: `watch-fs.py`
 
 `watch-fs.py` reads and writes files over the [Adafruit BLE File Transfer
@@ -86,10 +92,7 @@ live watch.
 `watch-fs.py ADDRESS install ../app-tabata --name Tabata --icon ios-flame-outline`.
 
 `get` survives a broken link: it stores the bytes in `.NAME.SIZE-MTIME.part` beside the target, reconnects and
-goes on from there, and replaces the target only when the file is complete. A chunk is stored only once the reply after it came in its place: with
-two programs of this host on the file service, BlueZ delivers each notification twice to both, which garbles the chunk
-(2026-12-30: 301 notifications doubled while a second one was subscribed for 10 s, none otherwise). Nothing keeps two
-programs from doing so: only this `get` notices and tries again, the others fail. It gives up after 5 connections in a row
+goes on from there, and replaces the target only when the file is complete. A chunk is stored only once the reply after it came in its place, which catches a garbled stream. It gives up after 5 connections in a row
 without a new byte, and keeps the `.part`: the same command resumes it. SIZE and MTIME are those of the
 file on the watch: when it changed, the transfer starts over, so a file that is still growing resumes only while it does not
 grow. `put` does not resume. On a terminal, or with `--progress` (before the command), both show bytes, rate and time left on stderr;

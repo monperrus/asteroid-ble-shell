@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -147,6 +148,26 @@ async def write_size(char: Any) -> int:
     if not isinstance(size, int) or size < MIN_WRITE_SIZE:
         size = MIN_WRITE_SIZE
     return min(size, MAX_ATTRIBUTE_VALUE_SIZE)
+
+
+class Busy(Exception):
+    """Another program of this host has the characteristic: trying again later can help."""
+
+
+async def subscribe(client: BleakClient, char: Any, callback: Callable[[Any, bytearray], None]) -> None:
+    """Notifications of ``char`` for this program alone; ``Busy`` at once while another has them.
+
+    BlueZ delivers a notification once per ``StartNotify`` client, each time to all of them: with two, both get every
+    one twice, and their streams are garbled (2026-12-30). ``AcquireNotify`` it grants only to one, and takes back
+    when that program ends, however it ends. It refuses with NotPermitted when the characteristic is acquired, and
+    with InProgress when a ``StartNotify`` client has it.
+    """
+    try:
+        await client.start_notify(char, callback, bluez={"use_start_notify": False})
+    except BleakDBusError as error:
+        if error.dbus_error in ("org.bluez.Error.NotPermitted", "org.bluez.Error.InProgress"):
+            raise Busy("another program of this computer is using this service of the watch") from error
+        raise
 
 
 async def bluez_connected(path: str) -> bool:

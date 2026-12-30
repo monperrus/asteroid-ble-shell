@@ -282,3 +282,31 @@ def test_write_size_falls_back_to_bleak(monkeypatch) -> None:
     assert asyncio.run(ble_link.write_size(_char("/p", 244))) == 244
     assert asyncio.run(ble_link.write_size(_char(None, None))) == 20
     assert asyncio.run(ble_link.write_size(_char(None, 600))) == 512
+
+
+class Notifier:
+    def __init__(self, error: str | None = None) -> None:
+        self.error, self.kwargs = error, None
+
+    async def start_notify(self, _char, _callback, **kwargs) -> None:
+        self.kwargs = kwargs
+        if self.error:
+            raise ble_link.BleakDBusError(self.error, ["Notify acquired"])
+
+
+def test_subscribe_is_exclusive() -> None:
+    ble = Notifier()
+    asyncio.run(ble_link.subscribe(ble, "char", print))
+    assert ble.kwargs == {"bluez": {"use_start_notify": False}}  # AcquireNotify, which BlueZ grants to one program
+
+
+@pytest.mark.parametrize("error", ["org.bluez.Error.NotPermitted", "org.bluez.Error.InProgress"])
+def test_subscribe_says_when_another_program_has_it(error: str) -> None:
+    with pytest.raises(ble_link.Busy, match="another program"):
+        asyncio.run(ble_link.subscribe(Notifier(error), "char", print))
+    assert not issubclass(ble_link.Busy, RuntimeError)  # watch-alarm exits 1 on those, 75 (retry later) on this
+
+
+def test_subscribe_passes_other_errors_on() -> None:
+    with pytest.raises(ble_link.BleakDBusError):
+        asyncio.run(ble_link.subscribe(Notifier("org.bluez.Error.Failed"), "char", print))

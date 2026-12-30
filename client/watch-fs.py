@@ -250,8 +250,8 @@ async def fetch(client: fts.Client, download: Download) -> dict | None:
     download.begin(version)
     size, path = version[0], download.remote.encode()
     download.progress.update(download.done, size)
-    # A chunk is stored once the next reply has come in its place: BlueZ sends each notification once per
-    # subscribed program of this host, to all of them, so with two a chunk of the right length holds the wrong bytes.
+    # A chunk is stored once the next reply has come in its place: a program that subscribes without
+    # ble_link.subscribe can double notifications, and a chunk of the right length then holds the wrong bytes.
     chunk, at, command = b"", download.done, fts.READ
     async with client._lock:
         while at < size:
@@ -397,7 +397,7 @@ async def open_client(args: argparse.Namespace) -> AsyncIterator[fts.Client]:
             await asyncio.wait_for(ble.write_gatt_char(char, data, response=False), args.timeout)
 
         client = fts.Client(send, size, timeout=args.timeout)
-        await ble.start_notify(char, lambda _, data: client.on_notify(data))
+        await ble_link.subscribe(ble, char, lambda _, data: client.on_notify(data))
         try:
             yield client
         finally:

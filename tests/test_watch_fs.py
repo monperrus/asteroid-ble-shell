@@ -279,9 +279,6 @@ def test_each_connection_ends_its_subscription(tmp_path: Path, monkeypatch) -> N
         async def read_gatt_char(self, _char) -> bytes:
             return b"\x04"
 
-        async def start_notify(self, _char, _callback) -> None:
-            calls.append("start")
-
         async def stop_notify(self, _char) -> None:
             calls.append("stop")
 
@@ -292,7 +289,11 @@ def test_each_connection_ends_its_subscription(tmp_path: Path, monkeypatch) -> N
     async def write_size(_char) -> int:
         return 20
 
-    monkeypatch.setitem(sys.modules, "ble_link", SimpleNamespace(WatchLink=link, write_size=write_size))
+    async def subscribe(_ble, _char, _callback) -> None:
+        calls.append("start")
+
+    monkeypatch.setitem(sys.modules, "ble_link",
+                        SimpleNamespace(WatchLink=link, write_size=write_size, subscribe=subscribe))
 
     async def use() -> None:
         async with watch_fs.open_client(watch_fs.parse_args(["AA:BB:CC:DD:EE:FF", "ls"])):

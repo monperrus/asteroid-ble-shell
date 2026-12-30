@@ -63,7 +63,7 @@ def main() -> int:
         char = ble.services.get_characteristic(fts.TRANSFER_UUID)
         size = min(getattr(char, "max_write_without_response_size", 20) or 20, 512)
         buffer = BleakPacketBuffer(loop, ble, char, size)
-        await ble.start_notify(char, lambda _, data: buffer.packets.put(bytes(data)))
+        await ble_link.subscribe(ble, char, lambda _, data: buffer.packets.put(bytes(data)))
         return ble, buffer
 
     _ble, buffer = asyncio.run_coroutine_threadsafe(connect(), loop).result(timeout=60)
